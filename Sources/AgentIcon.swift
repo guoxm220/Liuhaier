@@ -15,7 +15,7 @@ struct AgentIcon: View {
                 Image(nsImage: artwork).resizable().interpolation(.high)
                     .aspectRatio(contentMode: fillsTile ? .fill : .fit)
             } else {
-                Image(systemName: provider == .codex ? "chevron.left.forwardslash.chevron.right" : "sparkles")
+                Image(systemName: provider.symbol)
                     .font(.system(size: size * 0.58, weight: .semibold))
             }
         }
@@ -85,15 +85,14 @@ struct AgentIcon: View {
     }
 
     private static func source(for provider: QuotaProvider) -> NSImage? {
-        let name = provider == .codex ? "ChatGPT" : "ZCode"
+        let name = provider.appName
         let roots = [URL(fileURLWithPath: "/Applications"),
                      FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications")]
         let application = roots.map { $0.appendingPathComponent(name + ".app") }
             .first { FileManager.default.fileExists(atPath: $0.path) }
-        let bundleID = provider == .codex ? "com.openai.chat" : "dev.zcode.app"
+        let bundleID = provider.bundleID
         guard let app = application ?? workspace.urlForApplication(withBundleIdentifier: bundleID) else { return nil }
-        // This ChatGPT bundle also carries a Codex icon. Use its explicit ChatGPT artwork.
-        let resource = provider == .codex ? "icon-chatgpt" : "icon"
+        let resource = provider.iconResource
         if let url = Bundle(url: app)?.url(forResource: resource, withExtension: "icns"),
            let icon = NSImage(contentsOf: url) { return icon }
         return workspace.icon(forFile: app.path)

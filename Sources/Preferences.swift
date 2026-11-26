@@ -16,8 +16,11 @@ enum PreferencesPage: String, CaseIterable {
 }
 
 @MainActor final class PreferencesState: ObservableObject {
-    @Published var page = PreferencesPage.general
+    @Published var page = PreferencesPage.general { didSet { onPageChange?(page) } }
     @Published var leadingSlot = true
+    /// 0 shows the focus statistics, 1 the timer settings.
+    @Published var focusPanel = 0 { didSet { onPageChange?(page) } }
+    var onPageChange: ((PreferencesPage) -> Void)?
 }
 
 enum CompactWidget: String, CaseIterable, Identifiable {
@@ -60,8 +63,10 @@ enum CompactWidget: String, CaseIterable, Identifiable {
 
     func accent(saturation: Double) -> Color {
         switch self {
-        case .codex, .month: return IslandPalette.tint(0.34, 0.69, 1, saturation: saturation)
-        case .glm, .year: return IslandPalette.tint(0.73, 0.54, 1, saturation: saturation)
+        case .codex: return QuotaProvider.codex.accent(saturation: saturation)
+        case .glm: return QuotaProvider.glm.accent(saturation: saturation)
+        case .month: return IslandPalette.tint(0.34, 0.69, 1, saturation: saturation)
+        case .year: return IslandPalette.tint(0.73, 0.54, 1, saturation: saturation)
         case .week, .battery: return IslandPalette.tint(0.49, 0.91, 0.65, saturation: saturation)
         default: return IslandPalette.tint(1, 0.65, 0.30, saturation: saturation)
         }
@@ -167,6 +172,7 @@ struct CompactLayout: View {
 struct PreferencesView: View {
     @ObservedObject var model: IslandModel
     @ObservedObject var state: PreferencesState
+    @StateObject private var focusState = FocusViewState()
 
     private let columns = Array(repeating: GridItem(.flexible(), spacing: 8), count: 5)
 
@@ -175,7 +181,10 @@ struct PreferencesView: View {
             VStack(alignment: .leading, spacing: 5) {
                 ForEach(PreferencesPage.allCases, id: \.self) { page in
                     Button { state.page = page } label: {
-                        Label(page.rawValue, systemImage: page.icon)
+                        HStack(spacing: 7) {
+                            Image(systemName: page.icon).frame(width: 18)
+                            Text(page.rawValue).lineLimit(1).fixedSize()
+                        }
                             .font(.system(size: 13, weight: state.page == page ? .semibold : .medium))
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.horizontal, 10).padding(.vertical, 8)
@@ -187,7 +196,7 @@ struct PreferencesView: View {
                 }
                 Spacer()
             }
-            .padding(12).frame(width: 118)
+            .padding(12).frame(width: 132)
             .background(Color(nsColor: .controlBackgroundColor))
             Divider()
             VStack(alignment: .leading, spacing: 10) {
@@ -198,7 +207,18 @@ struct PreferencesView: View {
                         switch state.page {
                         case .general: general
                         case .home: home
-                        case .focus: FocusPreferences(focus: model.focus)
+                        case .focus:
+                            Picker("专注页面", selection: $state.focusPanel) {
+                                Text("统计").tag(0)
+                                Text("节奏与提醒").tag(1)
+                            }.labelsHidden().pickerStyle(.segmented).frame(width: 218)
+                            if state.focusPanel == 0 {
+                                FocusDashboard(model: model, focus: model.focus,
+                                               reminders: model.reminders, state: focusState)
+                                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                            } else {
+                                FocusPreferences(focus: model.focus)
+                            }
                         case .tasks: ReminderPreferences(reminders: model.reminders, model: model)
                         case .agents: agents
                         }
@@ -207,7 +227,8 @@ struct PreferencesView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }.padding(20)
-        }.frame(minWidth: 650, minHeight: 512)
+        }.frame(minWidth: state.page == .focus && state.focusPanel == 0 ? 884 : 674,
+                minHeight: state.page == .focus && state.focusPanel == 0 ? 640 : 530)
             .background(Color(nsColor: .windowBackgroundColor))
     }
 
@@ -352,11 +373,15 @@ struct PreferencesView: View {
         HStack {
             Button(model.loading.contains(provider) ? "查询中…" : "刷新额度") { model.refresh(provider, force: true) }
                 .disabled(!model.isEnabled(provider) || model.loading.contains(provider)
-                          || (provider == .codex && model.codexLoginRunning))
+                          || model.isCooling(provider) || (provider == .codex && model.codexLoginRunning))
             if let error = model.errors[provider] {
                 Text(error).font(.caption).foregroundStyle(.orange)
             } else if let checked = model.checked[provider] {
                 Text("更新于 \(checked.formatted(date: .omitted, time: .shortened))")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if let retry = model.retryAt[provider] {
+                Text("\(retry.formatted(date: .omitted, time: .shortened)) 后可重试")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }

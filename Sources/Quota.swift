@@ -16,9 +16,34 @@ extension Array where Element == Limit {
     }
 }
 
+/// How a failed quota query should affect cached values and the next attempt.
+enum QuotaFailure: String {
+    /// The account cannot answer until the user signs in or configures a key.
+    case auth
+    /// The service answered, but not with quota we can show.
+    case invalid
+    case rateLimited
+    /// Timeout or network trouble: the previous value may still be current.
+    case transient
+}
+
 struct QuotaError: LocalizedError {
-    let errorDescription: String?
-    init(_ message: String) { errorDescription = message }
+    let errorDescription: String
+    let failure: QuotaFailure
+    init(_ message: String, _ failure: QuotaFailure = .invalid) {
+        self.errorDescription = message
+        self.failure = failure
+    }
+}
+
+/// Wait before asking again after a failure that may heal on its own.
+enum QuotaBackoff {
+    static let cap: TimeInterval = 1800
+
+    static func delay(_ failure: QuotaFailure, failures: Int) -> TimeInterval {
+        let base: TimeInterval = failure == .rateLimited ? 300 : 60
+        return min(cap, base * pow(2, Double(max(0, min(failures, 8) - 1))))
+    }
 }
 
 enum QuotaProvider: String, CaseIterable {
@@ -56,10 +81,10 @@ enum QuotaService {
         query[kSecReturnData as String] = true
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
-        if status == errSecItemNotFound { throw QuotaError("请在设置中添加个人 Coding Plan API Key") }
+        if status == errSecItemNotFound { throw QuotaError("请在设置中添加个人 Coding Plan API Key", .auth) }
         guard status == errSecSuccess, let data = result as? Data,
               let key = String(data: data, encoding: .utf8), !key.isEmpty else {
-            throw QuotaError("无法读取智谱钥匙串密钥，请检查 macOS 授权后刷新")
+            throw QuotaError("无法读取智谱钥匙串密钥，请检查 macOS 授权后刷新", .auth)
         }
         return key
     }
@@ -101,8 +126,11 @@ enum QuotaService {
         let session = URLSession(configuration: .ephemeral, delegate: NoRedirect(), delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
         let (data, response) = try await session.data(for: request)
-        guard let status = (response as? HTTPURLResponse)?.statusCode else { throw QuotaError("智谱未返回额度状态") }
-        guard status == 200 else { throw QuotaError("智谱额度查询失败（HTTP \(status)）") }
+        guard let status = (response as? HTTPURLResponse)?.statusCode else { throw QuotaError("智谱未返回额度状态", .transient) }
+        if status != 200 {
+            let failure: QuotaFailure = status == 429 ? .rateLimited : (200...499).contains(status) ? .auth : .transient
+            throw QuotaError("智谱额度查询失败（HTTP \(status)）", failure)
+        }
         return try parseGLM(data)
     }
 
@@ -112,7 +140,7 @@ enum QuotaService {
               [nil, 0, 200].contains(root?["code"] as? Int),
               let result = root?["data"] as? [String: Any],
               let rows = result["limits"] as? [[String: Any]] else {
-            throw QuotaError("智谱未返回有效的个人套餐额度")
+            throw QuotaError("智谱未返回有效的个人套餐额度", .invalid)
         }
         return try requireLimits(rows.enumerated().compactMap { index, row in
             let unit = row["unit"] as? Int
@@ -157,7 +185,7 @@ enum QuotaService {
     }
 
     private static func requireLimits(_ values: [Limit]) throws -> [Limit] {
-        guard !values.isEmpty else { throw QuotaError("当前账户未返回可显示的额度") }
+        guard !values.isEmpty else { throw QuotaError("当前账户未返回可显示的额度", .invalid) }
         return values
     }
 
@@ -170,7 +198,7 @@ enum QuotaService {
 
     static func codex() throws -> [Limit] {
         guard let executable = codexExecutable() else {
-            throw QuotaError("请先安装并登录 Codex CLI")
+            throw QuotaError("请先安装并登录 Codex CLI", .auth)
         }
         let process = Process()
         let input = Pipe(), output = Pipe()
@@ -240,13 +268,13 @@ private final class CodexConnection: @unchecked Sendable {
         while replies[id] == nil && !ended {
             if !lock.wait(until: deadline) { break }
         }
-        guard let frame = replies.removeValue(forKey: id) else { throw QuotaError("Codex 额度查询未收到响应") }
+        guard let frame = replies.removeValue(forKey: id) else { throw QuotaError("Codex 额度查询未收到响应", .transient) }
         guard let result = frame["result"] as? [String: Any] else {
             let message = (frame["error"] as? [String: Any])?["message"] as? String ?? ""
             if message.localizedCaseInsensitiveContains("auth") || message.localizedCaseInsensitiveContains("login") {
-                throw QuotaError("请在 Codex CLI 中确认 ChatGPT 登录")
+                throw QuotaError("请在 Codex CLI 中确认 ChatGPT 登录", .auth)
             }
-            throw QuotaError("Codex 暂时无法查询账户额度")
+            throw QuotaError("Codex 暂时无法查询账户额度", .transient)
         }
         return result
     }

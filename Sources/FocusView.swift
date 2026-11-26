@@ -487,7 +487,6 @@ struct FocusPreferences: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Label("节奏与提醒", systemImage: "slider.horizontal.3").font(.headline)
             VStack(spacing: 0) {
                 row("流程模式") {
                     Picker("流程模式", selection: $focus.settings.mode) {

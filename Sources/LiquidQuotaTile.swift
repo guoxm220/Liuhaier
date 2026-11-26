@@ -16,10 +16,7 @@ struct LiquidQuotaTile: View {
     let saturation: Double
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var accent: Color {
-        provider == .codex ? IslandPalette.tint(0.23, 0.59, 0.97, saturation: saturation)
-            : IslandPalette.tint(0.59, 0.35, 0.98, saturation: saturation)
-    }
+    private var accent: Color { provider.accent(saturation: saturation) }
 
     var body: some View {
         let tile = RoundedRectangle(cornerRadius: 17)

@@ -168,6 +168,7 @@ extension NSScreen {
     var targetFrame: NSRect?
     var dragOrigin: Double?
     var usingNotch: Bool
+    let morph = IslandMorph()
 
     init(screen: NSScreen, preview: Bool, hideFullscreen: Bool) {
         self.screen = screen
@@ -214,7 +215,8 @@ enum DisplayGeometry {
         let width = min(max(200, expanded ? expandedWidth : compactWidth), screen.width - 14)
         let height: CGFloat
         if expanded {
-            let base: CGFloat = page == .home ? max(133, 141 + options.height)
+            // 149 is the home panel's natural height; a smaller target is pushed back out by the content.
+            let base: CGFloat = page == .home ? max(149, 149 + options.height)
                 : page == .usage ? 311 + options.height : 269 + options.height
             height = min(visibleHeight, base + (notchWidth != nil ? 18 : 0))
         } else {

@@ -71,6 +71,9 @@ enum IslandPage: String, CaseIterable {
     @Published var errors: [QuotaProvider: String] = [:]
     @Published var loading: Set<QuotaProvider> = []
     private var lastAttempt: [QuotaProvider: Date] = [:]
+    private var failures: [QuotaProvider: Int] = [:]
+    /// Set only after a failure that may heal on its own; manual refresh waits too.
+    @Published var retryAt: [QuotaProvider: Date] = [:]
     private let defaults: UserDefaults?
 
     init(defaults: UserDefaults? = .standard) {
@@ -109,8 +112,12 @@ enum IslandPage: String, CaseIterable {
         provider == .codex ? codexEnabled : glmEnabled
     }
 
+    func isCooling(_ provider: QuotaProvider) -> Bool {
+        (retryAt[provider] ?? .distantPast) > .now
+    }
+
     private func saveProvider(_ provider: QuotaProvider, enabled: Bool) {
-        defaults?.set(enabled, forKey: provider == .codex ? "codexEnabled" : "glmEnabled")
+        defaults?.set(enabled, forKey: provider.defaultsKey)
         invalidate(provider)
         if enabled { refresh(provider) }
         else if provider == .codex { cancelCodexLogin() }
@@ -122,6 +129,8 @@ enum IslandPage: String, CaseIterable {
         checked[provider] = nil
         errors[provider] = nil
         lastAttempt[provider] = nil
+        failures[provider] = nil
+        retryAt[provider] = nil
         loading.remove(provider)
     }
 
@@ -199,7 +208,8 @@ enum IslandPage: String, CaseIterable {
     }
 
     func refresh(_ provider: QuotaProvider, force: Bool = false) {
-        guard defaults != nil, isEnabled(provider), !loading.contains(provider), provider != .codex || !codexLoginRunning else { return }
+        guard defaults != nil, isEnabled(provider), !loading.contains(provider), !isCooling(provider),
+              provider != .codex || !codexLoginRunning else { return }
         if let previous = lastAttempt[provider], Date().timeIntervalSince(previous) < (force ? 15 : 300) { return }
         lastAttempt[provider] = .now
         loading.insert(provider)
@@ -213,19 +223,24 @@ enum IslandPage: String, CaseIterable {
                 limits[provider] = rows
                 checked[provider] = .now
                 errors[provider] = nil
+                failures[provider] = nil
+                retryAt[provider] = nil
                 if provider == .glm { glmCredential = .saved }
                 if provider == .codex { codexLoginMessage = "" }
             } catch {
                 guard epoch == providerEpoch[provider, default: 0] else { return }
-                if provider == .codex {
-                    limits[provider] = nil
-                    checked[provider] = nil
-                }
+                let failure = (error as? QuotaError)?.failure ?? .transient
                 errors[provider] = (error as? QuotaError)?.errorDescription ?? "查询失败，请检查网络后重试"
-                if provider == .glm, let message = errors[provider],
-                   message.contains("HTTP 401") || message.contains("HTTP 403") || message.contains("钥匙串密钥") {
+                if failure == .auth || failure == .invalid {
+                    // The account itself cannot answer, so older numbers would mislead.
                     limits[provider] = nil
                     checked[provider] = nil
+                    failures[provider] = nil
+                    retryAt[provider] = nil
+                } else {
+                    // Keep showing the last successful quota, marked as old, and back off.
+                    failures[provider, default: 0] += 1
+                    retryAt[provider] = .now.addingTimeInterval(QuotaBackoff.delay(failure, failures: failures[provider] ?? 1))
                 }
             }
             loading.remove(provider)
@@ -270,7 +285,7 @@ struct IslandView: View {
     private let panel = Color(white: 0.095)
 
     var body: some View {
-        Group {
+        ZStack {
             if presentation.expanded {
                 VStack(alignment: .leading, spacing: 8) {
                     if physicalNotch { Color.clear.frame(height: 5) }
@@ -285,14 +300,20 @@ struct IslandView: View {
                 .padding(.horizontal, 36)
                 .padding(.top, 5)
                 .padding(.bottom, presentation.page != .home ? 18 : 12)
+                // The island opens first; the panel content fades in once it has room.
+                .transition(.opacity.animation(.easeOut(duration: 0.22).delay(0.10)))
             } else {
-                Button(action: expand) {
-                    CompactLayout(model: model, physicalNotch: physicalNotch)
-                    .frame(maxHeight: .infinity)
+                CompactLayout(model: model, physicalNotch: physicalNotch)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .contentShape(Rectangle())
-                }.accessibilityLabel("展开刘海儿")
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("刘海儿")
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityAction(named: "展开刘海儿", expand)
+                .transition(.opacity.animation(.easeOut(duration: 0.08)))
             }
         }
+        .animation(.easeOut(duration: 0.2), value: presentation.expanded)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(IslandBackdrop(style: model.display.style))
         .foregroundStyle(.white)
@@ -304,12 +325,7 @@ struct IslandView: View {
 
     private var toolbar: some View {
         HStack(spacing: 4) {
-            Button { navigate(.home) } label: {
-                Text("刘海儿").font(.system(size: 13, weight: .bold))
-                    .padding(.horizontal, 11).padding(.vertical, 6)
-                    .background(presentation.page == .home ? panel : .clear, in: Capsule())
-            }.accessibilityLabel("概览")
-            ForEach(IslandPage.allCases.filter { $0 != .home }, id: \.self) { page in
+            ForEach(IslandPage.allCases, id: \.self) { page in
                 icon(page.icon, title: page.rawValue, selected: presentation.page == page) { navigate(page) }
             }
             Spacer()
@@ -345,7 +361,6 @@ struct IslandView: View {
     }
 
     private var home: some View {
-        ScrollView(.horizontal) {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(model.now.formatted(.dateTime.weekday(.wide)))
@@ -358,44 +373,26 @@ struct IslandView: View {
             }.frame(width: 92, alignment: .leading)
             calendar
             FocusRing(focus: focus, now: model.now, accent: amber).buttonStyle(.plain)
-            noteStack
-            Spacer(minLength: 0)
-            HStack(spacing: 8) {
-                homeQuota(.codex)
-                homeQuota(.glm)
-            }
-        }.frame(minWidth: 670, minHeight: 88)
-        }.scrollIndicators(.hidden).frame(height: 88)
+            noteCard.frame(maxWidth: .infinity)
+            homeQuota(.codex)
+            homeQuota(.glm)
+        }.frame(height: 88)
     }
 
-    private var noteStack: some View {
-        HStack(spacing: 5) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("便笺").font(.system(size: 10, weight: .semibold)).foregroundStyle(mint)
-                ZStack(alignment: .topLeading) {
-                    if model.note.isEmpty {
-                        Text("随手记一点…").foregroundStyle(.secondary).padding(.leading, 5).padding(.top, 3)
-                    }
-                    TextEditor(text: $model.note).scrollContentBackground(.hidden)
-                        .accessibilityLabel("便笺 \(model.noteIndex + 1)")
-                }.font(.system(size: 12))
-            }.padding(8).frame(width: 145, height: 84)
-                .background(Color(white: 0.055), in: RoundedRectangle(cornerRadius: 11))
-                .overlay { RoundedRectangle(cornerRadius: 11).strokeBorder(.white.opacity(0.11)) }
-
-            VStack(spacing: 0) {
-                ForEach(0..<4) { index in
-                    Button { model.noteIndex = index } label: {
-                        Circle().fill(index == model.noteIndex ? amber : Color(white: 0.30))
-                            .frame(width: index == model.noteIndex ? 7 : 5)
-                            .frame(width: 20, height: 19)
-                            .background(index == model.noteIndex ? amber.opacity(0.14) : .clear, in: Circle())
-                            .contentShape(Rectangle())
-                    }.accessibilityLabel("切换到便笺 \(index + 1)")
-                        .accessibilityAddTraits(index == model.noteIndex ? .isSelected : [])
+    private var noteCard: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text("便签").font(.system(size: 10, weight: .semibold)).foregroundStyle(mint)
+            ZStack(alignment: .topLeading) {
+                if model.note.isEmpty {
+                    Text("随手记一点…").foregroundStyle(.secondary).padding(.leading, 5).padding(.top, 3)
+                        .allowsHitTesting(false)
                 }
-            }.padding(.vertical, 4).background(panel, in: Capsule())
-        }
+                TextEditor(text: $model.note).scrollContentBackground(.hidden)
+                    .accessibilityLabel("便签")
+            }.font(.system(size: 12))
+        }.padding(8).frame(minWidth: 150, maxHeight: .infinity)
+            .background(Color(white: 0.055), in: RoundedRectangle(cornerRadius: 11))
+            .overlay { RoundedRectangle(cornerRadius: 11).strokeBorder(.white.opacity(0.11)) }
     }
 
     private var calendar: some View {
@@ -495,7 +492,14 @@ struct IslandView: View {
                             if let reset = row.reset { Text("\(reset.formatted(date: .abbreviated, time: .shortened)) 重置").foregroundStyle(.secondary) }
                         }.font(.system(size: 10))
                     }
-                    if let error { Text(error).font(.caption).foregroundStyle(amber) }
+                    if let error {
+                        Text(error).font(.caption).foregroundStyle(amber)
+                        if !rows.isEmpty { Text("以上为上次成功的额度").font(.caption).foregroundStyle(.secondary) }
+                    }
+                    if let retry = model.retryAt[provider] {
+                        Text("\(retry.formatted(date: .omitted, time: .shortened)) 后可重试")
+                            .font(.caption).foregroundStyle(amber)
+                    }
                     if rows.isEmpty && error == nil { Text(model.loading.contains(provider) ? "正在查询" : "等待查询").font(.caption).foregroundStyle(.secondary) }
                 }.padding(.trailing, 3)
             }
@@ -510,7 +514,34 @@ struct IslandView: View {
 
 }
 
+/// The island is rarely the key window; without this its first click only wakes it up.
+final class IslandHostingView<Content: View>: NSHostingView<Content> {
+    /// SwiftUI's own context menu swallows left clicks on the island's button, so use AppKit's.
+    var buildMenu: (() -> NSMenu)?
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func menu(for event: NSEvent) -> NSMenu? { buildMenu?() }
+    /// A press on the collapsed island opens it here rather than through a SwiftUI button,
+    /// which does not receive the click once the island has a menu.
+    var press: (() -> Bool)?
+    override func mouseDown(with event: NSEvent) {
+        if press?() == true { return }
+        super.mouseDown(with: event)
+    }
+}
+
+private final class MenuAction: NSObject {
+    private let handler: () -> Void
+    init(_ handler: @escaping () -> Void) { self.handler = handler }
+    @objc func run() { handler() }
+}
+
 final class IslandPanel: NSPanel {
+    /// Make the island key first, then always deliver the press: otherwise macOS uses the
+    /// first click on a non-key island only to focus it.
+    override func sendEvent(_ event: NSEvent) {
+        if !isKeyWindow, [.leftMouseDown, .rightMouseDown].contains(event.type) { makeKey() }
+        super.sendEvent(event)
+    }
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 }
@@ -523,9 +554,10 @@ final class IslandPanel: NSPanel {
     private var status: NSStatusItem?
     private var preferencesWindow: NSWindow?
     private let preferencesState = PreferencesState()
-    private var focusWindow: NSWindow?
-    private let focusState = FocusViewState()
     private var outsideMonitor: Any?
+    private var hotKey: IslandHotKey?
+    private var clickWatch = ClickWatch()
+    private var clickTimer: Timer?
     private var fullscreen: Set<CGDirectDisplayID> = []
 
     init(preview: Bool) {
@@ -549,6 +581,11 @@ final class IslandPanel: NSPanel {
             if args.contains("--interactive-preview") { installMenu() }
         } else {
             installMenu()
+            preferencesState.onPageChange = { [weak self] page in self?.fitPreferences(page) }
+            // Control-Option-L opens or closes the island from any app.
+            hotKey = IslandHotKey { [weak self] in self?.toggleIsland() }
+            // The global monitor only fires when macOS trusts the app; the button
+            // sampling in update() covers the island otherwise.
             outsideMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
                 Task { @MainActor in self?.outsideClick() }
             }
@@ -556,6 +593,10 @@ final class IslandPanel: NSPanel {
         reconcileSurfaces()
         if args.contains("--check-native-display") {
             runNativeDisplayCheck()
+            return
+        }
+        if args.contains("--check-island-interaction") {
+            runInteractionCheck()
             return
         }
         if preview, let surface = preferredSurface {
@@ -570,23 +611,24 @@ final class IslandPanel: NSPanel {
                     : args.contains("--tasks-settings") ? .tasks : .general
                 presentPreferences(page)
             }
-            if args.contains("--focus-preview") { openFocus() }
+            if args.contains("--focus-preview") {
+                preferencesState.focusPanel = args.contains("--focus-rules") ? 1 : 0
+                presentPreferences(.focus)
+            }
         }
 
         if preview && !args.contains("--interactive-preview") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in self?.renderPreview() }
         } else {
-            let timer = Timer(timeInterval: 0.10, repeats: true) { [weak self] _ in
-                MainActor.assumeIsolated { self?.update() }
-            }
-            RunLoop.main.add(timer, forMode: .common)
-            monitor = timer
+            scheduleTick()
         }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         monitor?.invalidate()
         model.cancelCodexLogin()
+        monitor?.invalidate()
+        clickTimer?.invalidate()
         if let outsideMonitor { NSEvent.removeMonitor(outsideMonitor) }
     }
 
@@ -625,7 +667,14 @@ final class IslandPanel: NSPanel {
                 drag: { [weak self, weak surface] offset, done in
                     if let surface { self?.drag(surface, offset: offset, done: done) }
                 }, physicalNotch: surface.usingNotch)
-            surface.panel.contentView = NSHostingView(rootView: content)
+            let hosting = IslandHostingView(rootView: content)
+            hosting.buildMenu = { [weak self, weak surface] in self?.islandMenu(for: surface) ?? NSMenu() }
+            hosting.press = { [weak self, weak surface] in
+                guard let surface, !surface.presentation.expanded else { return false }
+                self?.show(surface, explicit: true)
+                return true
+            }
+            surface.panel.contentView = hosting
             surfaces[screen.displayID] = surface
             resize(surface, animated: false)
             if !fullscreen.contains(screen.displayID) { surface.panel.orderFrontRegardless() }
@@ -633,15 +682,68 @@ final class IslandPanel: NSPanel {
     }
 
     private var auxWindowVisible: Bool {
-        preferencesWindow?.isVisible == true || focusWindow?.isVisible == true
+        preferencesWindow?.isVisible == true
     }
 
-    private func outsideClick() {
-        let pointer = NSEvent.mouseLocation
+    private func outsideClick() { outsideClick(at: NSEvent.mouseLocation) }
+
+    private func outsideClick(at point: NSPoint) {
         for surface in surfaces.values where surface.presentation.expanded && !surface.presentation.locked
-            && !auxWindowVisible && surface.panel.attachedSheet == nil && !surface.panel.frame.contains(pointer) {
+            && !auxWindowVisible && surface.panel.attachedSheet == nil
+            && !(surface.targetFrame ?? surface.panel.frame).contains(point) {
             hide(surface)
         }
+    }
+
+    private func islandMenu(for surface: IslandSurface?) -> NSMenu {
+        let menu = NSMenu()
+        func add(_ title: String, key: String = "", _ handler: @escaping () -> Void) {
+            let item = NSMenuItem(title: title, action: #selector(MenuAction.run), keyEquivalent: key)
+            item.target = MenuAction(handler)
+            item.keyEquivalentModifierMask = key.isEmpty ? [] : [.control, .option]
+            menu.addItem(item)
+        }
+        guard let surface else { return menu }
+        let open = surface.presentation.expanded
+        add(open ? "收起刘海儿" : "展开刘海儿", key: "l") { [weak self] in
+            if open { self?.hide(surface) } else { self?.show(surface, explicit: true) }
+        }
+        if !open { add("展开并保持展开") { [weak self] in
+            surface.presentation.locked = true
+            self?.show(surface, explicit: true)
+        } }
+        add(surface.presentation.locked ? "取消保持展开" : "保持展开") { surface.presentation.locked.toggle() }
+        menu.addItem(.separator())
+        add("查看额度") { [weak self] in
+            surface.presentation.page = .usage
+            self?.show(surface, explicit: true)
+        }
+        add("专注统计") { [weak self] in self?.openFocus() }
+        add("设置…") { [weak self] in self?.presentPreferences(.general) }
+        menu.addItem(.separator())
+        add("退出刘海儿") { NSApp.terminate(nil) }
+        return menu
+    }
+
+    private func toggleIsland() {
+        guard let surface = preferredSurface else { return }
+        // Clicking into one of the island's text fields makes it key; treat that as an explicit open.
+        if surface.presentation.expanded && !surface.panel.isKeyWindow { hide(surface) }
+        else { show(surface, explicit: true) }
+    }
+
+    /// Wakes often enough to follow the pointer and clicks while open, less often while idle.
+    private func scheduleTick() {
+        monitor?.invalidate()
+        let open = surfaces.values.contains { $0.presentation.expanded || $0.dragOrigin != nil }
+        let timer = Timer(timeInterval: open ? 0.10 : 0.25, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.update()
+                self?.scheduleTick()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        monitor = timer
     }
 
     private func installMenu() {
@@ -695,37 +797,36 @@ final class IslandPanel: NSPanel {
     @objc private func openSettings() { presentPreferences(.general) }
 
     @objc private func openFocus() {
-        if focusWindow == nil {
-            let dashboard = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 795, height: 714),
-                                     styleMask: [.titled, .closable, .miniaturizable, .resizable],
-                                     backing: .buffered, defer: false)
-            dashboard.title = "刘海儿专注"
-            dashboard.isReleasedWhenClosed = false
-            dashboard.contentMinSize = NSSize(width: 710, height: 500)
-            dashboard.contentView = NSHostingView(rootView: FocusDashboard(model: model, focus: model.focus,
-                                                                         reminders: model.reminders, state: focusState))
-            dashboard.center()
-            focusWindow = dashboard
-        }
-        NSApp.activate(ignoringOtherApps: true)
-        focusWindow?.makeKeyAndOrderFront(nil)
+        preferencesState.focusPanel = 0
+        presentPreferences(.focus)
     }
 
     private func presentPreferences(_ page: PreferencesPage) {
         preferencesState.page = page
         if preferencesWindow == nil {
-            let settings = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 650, height: 512),
-                                    styleMask: [.titled, .closable], backing: .buffered, defer: false)
+            let settings = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 674, height: 610),
+                                    styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                                    backing: .buffered, defer: false)
             settings.title = "刘海儿设置"
             settings.isReleasedWhenClosed = false
+            settings.contentMinSize = NSSize(width: 674, height: 530)
             settings.contentView = NSHostingView(rootView: PreferencesView(model: model, state: preferencesState))
             settings.center()
             preferencesWindow = settings
         }
+        fitPreferences(page)
         if !preview { model.checkGLMCredential() }
         NSApp.activate(ignoringOtherApps: true)
         preferencesWindow?.makeKeyAndOrderFront(nil)
     }
+    /// The focus statistics need a taller window than the other pages; keep the top-left corner.
+    private func fitPreferences(_ page: PreferencesPage) {
+        guard let window = preferencesWindow, page == .focus, preferencesState.focusPanel == 0 else { return }
+        let size = NSSize(width: max(window.frame.width, 900), height: max(window.frame.height, 840))
+        window.setFrame(NSRect(x: window.frame.minX, y: window.frame.maxY - size.height,
+                               width: size.width, height: size.height), display: true, animate: true)
+    }
+
     @objc private func quit() { NSApp.terminate(nil) }
 
     private func show(_ surface: IslandSurface, explicit: Bool) {
@@ -735,6 +836,7 @@ final class IslandPanel: NSPanel {
         surface.presentation.expanded = true
         resize(surface)
         surface.panel.orderFrontRegardless()
+        scheduleTick()
         if surface.presentation.page != .tasks { QuotaProvider.allCases.forEach { model.refresh($0) } }
     }
 
@@ -746,17 +848,17 @@ final class IslandPanel: NSPanel {
         surface.pointerLeft = nil
         surface.waitForExit = true
         resize(surface)
+        scheduleTick()
     }
 
     private func resize(_ surface: IslandSurface, animated: Bool = true) {
         let frame = surface.frame(options: model.display)
         if animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = surface.presentation.expanded ? 0.28 : 0.22
-                context.timingFunction = CAMediaTimingFunction(controlPoints: 0.18, 0.82, 0.26, 1)
-                surface.panel.animator().setFrame(frame, display: true)
-            }
-        } else { surface.panel.setFrame(frame, display: true) }
+            surface.morph.run(from: surface.panel.frame, to: frame, in: surface.panel)
+        } else {
+            surface.morph.cancel()
+            surface.panel.setFrame(frame, display: true)
+        }
         surface.page = surface.presentation.page
         surface.wasExpanded = surface.presentation.expanded
         surface.targetFrame = frame
@@ -764,6 +866,7 @@ final class IslandPanel: NSPanel {
 
     private func drag(_ surface: IslandSurface, offset: CGFloat, done: Bool) {
         guard model.display.movable else { return }
+        surface.morph.cancel()
         let key = String(surface.screen.displayID)
         if surface.dragOrigin == nil { surface.dragOrigin = model.display.offsets[key] ?? 0 }
         let maxOffset = max(0, (surface.screen.frame.width - surface.panel.frame.width) / 2)
@@ -793,6 +896,37 @@ final class IslandPanel: NSPanel {
             }
         }
         for surface in surfaces.values { updateSurface(surface, now: now) }
+        syncClickSampler()
+    }
+
+    /// A quick click lasts a few dozen milliseconds, far less than one idle tick, so sample the
+    /// mouse buttons at 60 Hz only while an un-pinned island is open.
+    private func syncClickSampler() {
+        let needed = surfaces.values.contains { $0.presentation.expanded && !$0.presentation.locked }
+        if needed == (clickTimer != nil) { return }
+        clickTimer?.invalidate()
+        clickTimer = nil
+        guard needed else { return }
+        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.sampleClick() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        clickTimer = timer
+    }
+
+    private func sampleClick() {
+        if let started = clickWatch.release(pressed: NSEvent.pressedMouseButtons != 0,
+                                            pointer: NSEvent.mouseLocation, inside: covers) {
+            outsideClick(at: started)
+        }
+    }
+
+    /// True for points over the island or one of its windows, where a click is not an outside click.
+    private func covers(_ point: NSPoint) -> Bool {
+        [preferencesWindow].compactMap { $0 }.contains { $0.frame.contains(point) }
+            || surfaces.values.contains { surface in
+                (surface.targetFrame ?? surface.panel.frame).contains(point) || surface.panel.frame.contains(point)
+            }
     }
 
     private func updateSurface(_ surface: IslandSurface, now: Date, pointer: NSPoint = NSEvent.mouseLocation) {
@@ -921,10 +1055,123 @@ final class IslandPanel: NSPanel {
         }
     }
 
+    // Drives the real island with synthetic mouse and key events in a logged-in desktop session.
+    // The model is isolated, so nothing is saved; clicks away from the island land on empty desktop.
+    private func runInteractionCheck() {
+        guard let surface = preferredSurface else { exit(2) }
+        let panel = surface.panel
+        var samples: [CGFloat] = []
+        let sampler = Timer(timeInterval: 1.0 / 120, repeats: true) { _ in
+            MainActor.assumeIsolated { samples.append(panel.frame.height) }
+        }
+        RunLoop.main.add(sampler, forMode: .common)
+        scheduleTick()
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let report = InteractionReport()
+        DispatchQueue.global(qos: .utility).async { [self] in
+            func main<T>(_ body: @escaping @MainActor () -> T) -> T { DispatchQueue.main.sync { MainActor.assumeIsolated { body() } } }
+            func pause(_ seconds: Double) { Thread.sleep(forTimeInterval: seconds) }
+            func post(_ type: CGEventType, _ point: NSPoint) {
+                let height = CGDisplayBounds(CGMainDisplayID()).height
+                let button: CGMouseButton = [.rightMouseDown, .rightMouseUp].contains(type) ? .right : .left
+                CGEvent(mouseEventSource: nil, mouseType: type,
+                        mouseCursorPosition: CGPoint(x: point.x, y: height - point.y), mouseButton: button)?.post(tap: .cghidEventTap)
+            }
+            func click(_ point: NSPoint, right: Bool = false) {
+                post(right ? .rightMouseDown : .leftMouseDown, point)
+                pause(0.05)
+                post(right ? .rightMouseUp : .leftMouseUp, point)
+            }
+            func move(_ point: NSPoint) { post(.mouseMoved, point) }
+            func isOpen() -> Bool { main { surface.presentation.expanded } }
+            func menuShown() -> Bool {
+                let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+                return windows.contains {
+                    ($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid
+                        && ($0[kCGWindowLayer as String] as? NSNumber)?.intValue == 101
+                }
+            }
+            // A scratch window of our own is the click target away from the island, so the
+            // synthetic clicks never reach another app.
+            let scratch = main {
+                let screen = surface.screen.frame
+                let window = NSWindow(contentRect: NSRect(x: screen.midX - 80, y: screen.midY - 50, width: 160, height: 100),
+                                      styleMask: [.borderless], backing: .buffered, defer: false)
+                window.level = .floating
+                window.backgroundColor = .windowBackgroundColor
+                window.orderFrontRegardless()
+                return window
+            }
+            let away = main { NSPoint(x: scratch.frame.midX, y: scratch.frame.midY) }
+            defer { main { scratch.orderOut(nil) } }
+
+            let center = NSPoint(x: panel.frame.midX, y: panel.frame.maxY - panel.frame.height / 2)
+            pause(1.0)
+            var failed = false
+            func note(_ text: String) { report.add(text) }
+            func expect(_ ok: Bool, _ text: String) { note((ok ? "PASS " : "FAIL ") + text); if !ok { failed = true } }
+
+            move(away)
+            pause(1.4)
+            expect(!isOpen(), "starts collapsed")
+            let began = Date()
+            move(center)
+            var opened: TimeInterval?
+            while Date().timeIntervalSince(began) < 2.5 {
+                if isOpen() { opened = Date().timeIntervalSince(began); break }
+                pause(0.02)
+            }
+            note("hover opened after \(opened.map { String(format: "%.2f", $0) } ?? "never") s")
+            expect(opened != nil, "hovering the island opens it")
+            pause(0.5)
+            move(away)
+            pause(1.4)
+            expect(!isOpen(), "leaving an un-pinned island closes it")
+            do {
+                main { samples.removeAll() }
+                let clicked = Date()
+                click(center)
+                pause(0.9)
+                let heights = main { samples }
+                let settled = main { panel.frame.height }
+                expect(isOpen(), "clicking the island opens it")
+                expect((heights.max() ?? 0) > settled + 3 && abs(settled - (main { surface.targetFrame?.height ?? 0 })) < 1,
+                       "opening overshoots then settles (peak \(Int(heights.max() ?? 0)) pt, final \(Int(settled)) pt")
+                move(away)
+                pause(0.9)
+                expect(isOpen(), "a clicked-open island stays open when the pointer leaves")
+                click(away)
+                pause(1.0)
+                expect(!isOpen(), "a click away from the island closes it")
+            }
+
+            for down in [true, false] {
+                let event = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_ANSI_L), keyDown: down)
+                event?.flags = CGEventFlags.maskControl.union(.maskAlternate)
+                event?.post(tap: .cghidEventTap)
+            }
+            pause(0.9)
+            note(isOpen() ? "PASS Control-Option-L opens the island" : "UNVERIFIED Control-Option-L (key events need Accessibility to post)")
+            if isOpen() { main { self.hide(surface) } }
+
+            click(center, right: true)
+            pause(1.0)
+            let shown = menuShown()
+            click(away)
+            pause(0.8)
+            expect(shown, "right-clicking the island shows its menu")
+            expect(!menuShown(), "clicking elsewhere dismisses the menu")
+
+            note(report.failed ? "Island interaction FAILED" : "Island interaction finished")
+            FileHandle.standardOutput.write(Data((report.text + "\n").utf8))
+            exit(failed ? 1 : 0)
+        }
+    }
+
     private func renderPreview() {
         let args = CommandLine.arguments
-        let panel: NSWindow? = args.contains("--settings-preview") ? preferencesWindow
-            : args.contains("--focus-preview") ? focusWindow : preferredSurface?.panel
+        let panel: NSWindow? = args.contains("--settings-preview") || args.contains("--focus-preview")
+            ? preferencesWindow : preferredSurface?.panel
         guard let view = panel?.contentView,
               let image = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { NSApp.terminate(nil); return }
         view.layoutSubtreeIfNeeded()
@@ -960,7 +1207,8 @@ if CommandLine.arguments.contains("--check-codex") {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         let args = CommandLine.arguments
-        let delegate = IslandDelegate(preview: args.contains("--preview") || args.contains("--check-native-display"))
+        let delegate = IslandDelegate(preview: args.contains("--preview") || args.contains("--check-native-display")
+                                      || args.contains("--check-island-interaction"))
         app.delegate = delegate
         app.run()
     }

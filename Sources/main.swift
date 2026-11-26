@@ -337,7 +337,6 @@ struct IslandView: View {
                         .onEnded { drag($0.translation.width, true) })
                     .help("拖动刘海")
             }
-            icon("timer", title: "专注", action: openFocus)
             icon(presentation.locked ? "pin.fill" : "pin", title: presentation.locked ? "取消固定" : "固定展开", selected: presentation.locked) {
                 presentation.locked.toggle()
             }
@@ -536,10 +535,11 @@ private final class MenuAction: NSObject {
 }
 
 final class IslandPanel: NSPanel {
-    /// Make the island key first, then always deliver the press: otherwise macOS uses the
-    /// first click on a non-key island only to focus it.
+    /// macOS spends the first click on a non-key island on focusing it, and delivers it
+    /// unreliably, so the press that opens a collapsed island is handled here instead.
+    var opensOnPress: (() -> Bool)?
     override func sendEvent(_ event: NSEvent) {
-        if !isKeyWindow, [.leftMouseDown, .rightMouseDown].contains(event.type) { makeKey() }
+        if !isKeyWindow, event.type == .leftMouseDown, opensOnPress?() == true { return }
         super.sendEvent(event)
     }
     override var canBecomeKey: Bool { true }
@@ -674,6 +674,7 @@ final class IslandPanel: NSPanel {
                 self?.show(surface, explicit: true)
                 return true
             }
+            surface.panel.opensOnPress = hosting.press
             surface.panel.contentView = hosting
             surfaces[screen.displayID] = surface
             resize(surface, animated: false)
@@ -965,7 +966,7 @@ final class IslandPanel: NSPanel {
         } else if inside {
             surface.pointerLeft = nil
         } else if !surface.presentation.locked && !surface.explicit && !auxWindowVisible
-                    && !surface.panel.isKeyWindow && surface.dragOrigin == nil && surface.panel.attachedSheet == nil {
+                    && !surface.isEditingText && surface.dragOrigin == nil && surface.panel.attachedSheet == nil {
             if surface.pointerLeft == nil { surface.pointerLeft = now }
             if let left = surface.pointerLeft, now.timeIntervalSince(left) > 0.55 { hide(surface) }
         }
@@ -1127,6 +1128,18 @@ final class IslandPanel: NSPanel {
             move(away)
             pause(1.4)
             expect(!isOpen(), "leaving an un-pinned island closes it")
+            // Hovering opens, a click on plain content must not pin it, and leaving must still close it.
+            move(center)
+            while !isOpen() { pause(0.05) }
+            pause(0.6)
+            let body = main { NSPoint(x: panel.frame.minX + 80, y: panel.frame.midY) }
+            click(body)
+            pause(0.6)
+            expect(isOpen() && main { !surface.panel.isKeyWindow }, "a click on the opened island does not keep keyboard focus")
+            move(away)
+            pause(1.4)
+            expect(!isOpen(), "a hovered island still closes after a click inside it")
+
             do {
                 main { samples.removeAll() }
                 let clicked = Date()

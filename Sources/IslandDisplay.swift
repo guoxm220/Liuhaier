@@ -186,6 +186,9 @@ extension NSScreen {
         panel.becomesKeyOnlyIfNeeded = true
     }
 
+    /// Typing in a note or text field keeps the island open while the pointer wanders off.
+    var isEditingText: Bool { panel.firstResponder is NSTextView }
+
     func setFullscreenPolicy(_ hidden: Bool) {
         let behavior: NSWindow.CollectionBehavior = hidden ? [.canJoinAllSpaces, .stationary]
             : [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]

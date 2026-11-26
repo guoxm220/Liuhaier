@@ -218,7 +218,8 @@ struct TaskBoard: View {
                 ScrollView {
                     VStack(spacing: 5) {
                         if model.useReminders {
-                            ForEach(reminders.items) { item in
+                            // Finished reminders stay in the system list; the island lists what is left to do.
+                            ForEach(reminders.items.filter { !$0.completed }) { item in
                                 row(title: item.title, completed: item.completed, due: item.due,
                                     task: item.focusTask,
                                     toggle: { reminders.setCompleted(item, !item.completed) },

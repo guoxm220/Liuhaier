@@ -95,11 +95,14 @@ struct FocusDashboard: View {
             Label("灵动岛预览", systemImage: "rectangle.topthird.inset.filled")
                 .font(.caption.weight(.medium)).foregroundStyle(.white.opacity(0.72))
             Spacer()
-            FocusRing(focus: focus, now: model.now, accent: IslandPalette.tint(1, 0.64, 0.28, saturation: model.saturation))
-            Spacer()
             Text(focus.run.phase.rawValue).font(.caption).foregroundStyle(.white.opacity(0.72))
-        }.padding(.horizontal, 22).frame(height: 104)
-            .background(IslandShape().fill(.black))
+        }
+        // IslandShape curves inward by 22 pt before the content margin.
+        .padding(.horizontal, 42).frame(height: 104)
+        .overlay {
+            FocusRing(focus: focus, now: model.now, accent: IslandPalette.tint(1, 0.64, 0.28, saturation: model.saturation))
+        }
+        .background(IslandShape().fill(.black))
     }
 
     private var timer: some View {

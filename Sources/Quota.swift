@@ -28,21 +28,26 @@ enum QuotaFailure: String {
 }
 
 struct QuotaError: LocalizedError {
-    let errorDescription: String
+    let message: String
     let failure: QuotaFailure
-    init(_ message: String, _ failure: QuotaFailure = .invalid) {
-        self.errorDescription = message
+    let retryAfter: TimeInterval?
+    var errorDescription: String? { message }
+
+    init(_ message: String, _ failure: QuotaFailure = .invalid, retryAfter: TimeInterval? = nil) {
+        self.message = message
         self.failure = failure
+        self.retryAfter = retryAfter
     }
 }
 
-/// Wait before asking again after a failure that may heal on its own.
+/// Locally computed waits are capped; a longer server deadline still takes precedence.
 enum QuotaBackoff {
     static let cap: TimeInterval = 1800
 
-    static func delay(_ failure: QuotaFailure, failures: Int) -> TimeInterval {
+    static func delay(_ failure: QuotaFailure, failures: Int, retryAfter: TimeInterval? = nil) -> TimeInterval {
         let base: TimeInterval = failure == .rateLimited ? 300 : 60
-        return min(cap, base * pow(2, Double(max(0, min(failures, 8) - 1))))
+        let local = min(cap, base * pow(2, Double(max(0, min(failures, 8) - 1))))
+        return max(local, retryAfter ?? 0)
     }
 }
 
@@ -126,12 +131,36 @@ enum QuotaService {
         let session = URLSession(configuration: .ephemeral, delegate: NoRedirect(), delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
         let (data, response) = try await session.data(for: request)
-        guard let status = (response as? HTTPURLResponse)?.statusCode else { throw QuotaError("智谱未返回额度状态", .transient) }
-        if status != 200 {
-            let failure: QuotaFailure = status == 429 ? .rateLimited : (200...499).contains(status) ? .auth : .transient
-            throw QuotaError("智谱额度查询失败（HTTP \(status)）", failure)
-        }
+        guard let http = response as? HTTPURLResponse else { throw QuotaError("智谱未返回额度状态", .transient) }
+        if http.statusCode != 200 { throw glmHTTPError(http) }
         return try parseGLM(data)
+    }
+
+    static func glmHTTPError(_ response: HTTPURLResponse, now: Date = .now) -> QuotaError {
+        let status = response.statusCode
+        let failure: QuotaFailure
+        switch status {
+        case 401, 403: failure = .auth
+        case 429: failure = .rateLimited
+        case 408, 425, 500...599: failure = .transient
+        default: failure = .invalid
+        }
+        let delay = failure == .rateLimited || status == 503
+            ? retryDelay(response.value(forHTTPHeaderField: "Retry-After"), now: now) : nil
+        return QuotaError("智谱额度查询失败（HTTP \(status)）", failure, retryAfter: delay)
+    }
+
+    private static func retryDelay(_ header: String?, now: Date) -> TimeInterval? {
+        guard let value = header?.trimmingCharacters(in: .whitespaces), !value.isEmpty else { return nil }
+        if value.utf8.allSatisfy({ (48...57).contains($0) }), let seconds = UInt64(value) {
+            return TimeInterval(seconds)
+        }
+        let parser = DateFormatter()
+        parser.locale = Locale(identifier: "en_US_POSIX")
+        parser.calendar = Calendar(identifier: .gregorian)
+        parser.timeZone = TimeZone(secondsFromGMT: 0)
+        parser.dateFormat = "EEE',' dd MMM yyyy HH':'mm':'ss 'GMT'"
+        return parser.date(from: value).map { max(0, $0.timeIntervalSince(now)) }
     }
 
     static func parseGLM(_ data: Data) throws -> [Limit] {
@@ -196,15 +225,29 @@ enum QuotaService {
         return paths.first(where: FileManager.default.isExecutableFile(atPath:))
     }
 
+    static func codexProcess(arguments: [String]) -> Process? {
+        guard let executable = codexExecutable() else { return nil }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        process.currentDirectoryURL = FileManager.default.temporaryDirectory
+        // Finder's PATH omits Homebrew, so npm's Codex launcher can miss Node.js.
+        var environment = ProcessInfo.processInfo.environment
+        var path = (environment["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin").split(separator: ":").map(String.init)
+        let executableDirectory = URL(fileURLWithPath: executable).deletingLastPathComponent().path
+        for directory in [executableDirectory, "/opt/homebrew/bin", "/usr/local/bin"] where !path.contains(directory) {
+            path.append(directory)
+        }
+        environment["PATH"] = path.joined(separator: ":")
+        process.environment = environment
+        return process
+    }
+
     static func codex() throws -> [Limit] {
-        guard let executable = codexExecutable() else {
+        guard let process = codexProcess(arguments: ["app-server", "--listen", "stdio://"]) else {
             throw QuotaError("请先安装并登录 Codex CLI", .auth)
         }
-        let process = Process()
         let input = Pipe(), output = Pipe()
-        process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = ["app-server", "--listen", "stdio://"]
-        process.currentDirectoryURL = FileManager.default.temporaryDirectory
         process.standardInput = input
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice

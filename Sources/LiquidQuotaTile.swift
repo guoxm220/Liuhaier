@@ -14,16 +14,17 @@ struct LiquidQuotaTile: View {
     let provider: QuotaProvider
     let remaining: Int?
     let saturation: Double
+    var side: CGFloat = 68
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var accent: Color { provider.accent(saturation: saturation) }
 
     var body: some View {
-        let tile = RoundedRectangle(cornerRadius: 17)
+        let tile = RoundedRectangle(cornerRadius: side / 4)
         ZStack(alignment: .bottomLeading) {
             tile.fill(LinearGradient(colors: [.white, Color(white: 0.79)],
                                      startPoint: .topLeading, endPoint: .bottomTrailing))
-            AgentIcon(provider: provider, size: 68, saturation: saturation, fillsTile: true)
+            AgentIcon(provider: provider, size: side * 0.82, saturation: saturation, fillsTile: true)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             if let remaining {
                 let fraction = Double(remaining) / 100
@@ -35,13 +36,13 @@ struct LiquidQuotaTile: View {
                 .animation(reduceMotion ? nil : .easeInOut(duration: 0.65), value: fraction)
             }
             Text(remaining.map { "\($0)%" } ?? "—")
-                .font(.system(size: 13, weight: .heavy, design: .rounded)).monospacedDigit()
+                .font(.system(size: side < 68 ? 11 : 13, weight: .heavy, design: .rounded)).monospacedDigit()
                 .foregroundStyle(.white)
                 .padding(.horizontal, 7).padding(.vertical, 3)
                 .background(IslandPalette.tint(0.065, 0.11, 0.19, saturation: saturation), in: Capsule())
                 .padding(5)
         }
-        .frame(width: 68, height: 68)
+        .frame(width: side, height: side)
         .clipShape(tile)
         .overlay { tile.strokeBorder(.white.opacity(0.54), lineWidth: 1) }
         .accessibilityHidden(true)

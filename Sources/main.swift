@@ -167,11 +167,8 @@ enum IslandPage: String, CaseIterable {
     }
 
     func startCodexLogin() {
-        guard codexEnabled, !codexLoginRunning, let executable = QuotaService.codexExecutable() else { return }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = ["login"]
-        process.currentDirectoryURL = FileManager.default.temporaryDirectory
+        guard codexEnabled, !codexLoginRunning,
+              let process = QuotaService.codexProcess(arguments: ["login"]) else { return }
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
@@ -240,7 +237,9 @@ enum IslandPage: String, CaseIterable {
                 } else {
                     // Keep showing the last successful quota, marked as old, and back off.
                     failures[provider, default: 0] += 1
-                    retryAt[provider] = .now.addingTimeInterval(QuotaBackoff.delay(failure, failures: failures[provider] ?? 1))
+                    let serverDelay = (error as? QuotaError)?.retryAfter
+                    let delay = QuotaBackoff.delay(failure, failures: failures[provider] ?? 1, retryAfter: serverDelay)
+                    retryAt[provider] = .now.addingTimeInterval(delay)
                 }
             }
             loading.remove(provider)
@@ -528,10 +527,19 @@ final class IslandHostingView<Content: View>: NSHostingView<Content> {
     }
 }
 
-private final class MenuAction: NSObject {
+private final class IslandMenuItem: NSMenuItem {
     private let handler: () -> Void
-    init(_ handler: @escaping () -> Void) { self.handler = handler }
-    @objc func run() { handler() }
+
+    init(title: String, key: String, handler: @escaping () -> Void) {
+        self.handler = handler
+        super.init(title: title, action: #selector(run(_:)), keyEquivalent: key)
+        target = self
+        keyEquivalentModifierMask = key.isEmpty ? [] : [.control, .option]
+    }
+
+    required init(coder: NSCoder) { fatalError("Island menu items are created in code") }
+
+    @objc private func run(_ sender: NSMenuItem) { handler() }
 }
 
 final class IslandPanel: NSPanel {
@@ -699,10 +707,7 @@ final class IslandPanel: NSPanel {
     private func islandMenu(for surface: IslandSurface?) -> NSMenu {
         let menu = NSMenu()
         func add(_ title: String, key: String = "", _ handler: @escaping () -> Void) {
-            let item = NSMenuItem(title: title, action: #selector(MenuAction.run), keyEquivalent: key)
-            item.target = MenuAction(handler)
-            item.keyEquivalentModifierMask = key.isEmpty ? [] : [.control, .option]
-            menu.addItem(item)
+            menu.addItem(IslandMenuItem(title: title, key: key, handler: handler))
         }
         guard let surface else { return menu }
         let open = surface.presentation.expanded
@@ -805,7 +810,7 @@ final class IslandPanel: NSPanel {
     private func presentPreferences(_ page: PreferencesPage) {
         preferencesState.page = page
         if preferencesWindow == nil {
-            let settings = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 674, height: 610),
+            let settings = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 724, height: 700),
                                     styleMask: [.titled, .closable, .miniaturizable, .resizable],
                                     backing: .buffered, defer: false)
             settings.title = "刘海儿设置"
@@ -924,10 +929,13 @@ final class IslandPanel: NSPanel {
 
     /// True for points over the island or one of its windows, where a click is not an outside click.
     private func covers(_ point: NSPoint) -> Bool {
-        [preferencesWindow].compactMap { $0 }.contains { $0.frame.contains(point) }
-            || surfaces.values.contains { surface in
-                (surface.targetFrame ?? surface.panel.frame).contains(point) || surface.panel.frame.contains(point)
-            }
+        if let preferencesWindow, preferencesWindow.isVisible, preferencesWindow.frame.contains(point) {
+            return true
+        }
+        return surfaces.values.contains { surface in
+            guard surface.panel.isVisible else { return false }
+            return (surface.targetFrame ?? surface.panel.frame).contains(point) || surface.panel.frame.contains(point)
+        }
     }
 
     private func updateSurface(_ surface: IslandSurface, now: Date, pointer: NSPoint = NSEvent.mouseLocation) {
@@ -1050,6 +1058,24 @@ final class IslandPanel: NSPanel {
                 precondition(candidate.panel.isVisible && candidate.panel.collectionBehavior.contains(.fullScreenAuxiliary))
                 candidate.panel.orderOut(nil)
             }
+            let menu = islandMenu(for: surface)
+            guard let itemIndex = menu.items.firstIndex(where: { $0.title == "查看额度" }) else {
+                preconditionFailure("quota menu item is missing")
+            }
+            precondition(menu.items[itemIndex].target != nil)
+            menu.performActionForItem(at: itemIndex)
+            precondition(surface.presentation.expanded && surface.presentation.page == .usage)
+            surface.morph.cancel()
+            panel.orderOut(nil)
+
+            let pointInSettings = NSPoint(x: target.frame.midX, y: target.frame.midY)
+            preferencesWindow = covering
+            covering.orderFrontRegardless()
+            precondition(covers(pointInSettings), "visible settings must count as inside")
+            covering.orderOut(nil)
+            precondition(!covers(pointInSettings), "closed settings must not consume an outside click")
+            preferencesWindow = nil
+            print("Native controls PASS: right-click menu action and closed-settings hit testing")
             print("Native window PASS: \(screens.count) screen(s), built-in/main/all, resize/drag, idle and focus visibility")
             print("WindowServer PASS: covering window detected, only the target screen hidden and restored")
             NSApp.terminate(nil)
@@ -1142,7 +1168,6 @@ final class IslandPanel: NSPanel {
 
             do {
                 main { samples.removeAll() }
-                let clicked = Date()
                 click(center)
                 pause(0.9)
                 let heights = main { samples }

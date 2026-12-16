@@ -124,7 +124,7 @@ struct CompactContent: View {
             } else {
                 switch widget {
                 case .empty: Color.clear.frame(width: 1, height: 1)
-                case .brand: Image(systemName: "circle.lefthalf.filled").foregroundStyle(widget.accent(saturation: model.saturation))
+                case .brand: Image(systemName: "circle.lefthalf.filled").resizable().scaledToFit().frame(width: 12, height: 12).foregroundStyle(widget.accent(saturation: model.saturation))
                 case .clock: Text(model.now.formatted(.dateTime.hour().minute()))
                 case .date: Text(model.now.formatted(.dateTime.month(.twoDigits).day(.twoDigits)))
                 case .weekday: Text(model.now.formatted(.dateTime.weekday(.abbreviated)))
@@ -182,7 +182,10 @@ struct PreferencesView: View {
                 ForEach(PreferencesPage.allCases, id: \.self) { page in
                     Button { state.page = page } label: {
                         HStack(spacing: 7) {
-                            Image(systemName: page.icon).frame(width: 18)
+                            Image(systemName: page.icon)
+                                .resizable().scaledToFit().frame(width: 15, height: 15)
+                                .frame(width: 20, height: 20)
+                                .foregroundStyle(state.page == page ? Color.accentColor : .secondary)
                             Text(page.rawValue).lineLimit(1).fixedSize()
                         }
                             .font(.system(size: 13, weight: state.page == page ? .semibold : .medium))
@@ -196,7 +199,7 @@ struct PreferencesView: View {
                 }
                 Spacer()
             }
-            .padding(12).frame(width: 132)
+            .padding(12).frame(width: 144)
             .background(Color(nsColor: .controlBackgroundColor))
             Divider()
             VStack(alignment: .leading, spacing: 10) {
@@ -223,7 +226,7 @@ struct PreferencesView: View {
                         case .agents: agents
                         }
                     }
-                    .padding(.trailing, 2).padding(.bottom, 4)
+                    .padding(.horizontal, 4).padding(.vertical, 6)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }.padding(20)
@@ -233,7 +236,7 @@ struct PreferencesView: View {
     }
 
     private var general: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 10) {
             DisplayPreferences(model: model)
             Divider()
             Toggle("鼠标悬停时展开", isOn: $model.hover)
@@ -247,8 +250,8 @@ struct PreferencesView: View {
                 }
             }
             HStack(spacing: 12) {
-                LiquidQuotaTile(provider: .codex, remaining: 72, saturation: model.saturation)
-                LiquidQuotaTile(provider: .glm, remaining: 54, saturation: model.saturation)
+                LiquidQuotaTile(provider: .codex, remaining: 72, saturation: model.saturation, side: 56)
+                LiquidQuotaTile(provider: .glm, remaining: 54, saturation: model.saturation, side: 56)
                 VStack(alignment: .leading, spacing: 3) {
                     Text("外观预览").font(.subheadline.weight(.semibold))
                     Text("调整岛体内容的颜色浓淡").font(.caption).foregroundStyle(.secondary)
@@ -275,7 +278,7 @@ struct PreferencesView: View {
                 CompactContent(widget: model.leadingWidget, model: model, focus: model.focus).frame(width: 65)
                 Capsule().fill(.white.opacity(0.15)).frame(width: 48, height: 5)
                 CompactContent(widget: model.trailingWidget, model: model, focus: model.focus).frame(width: 65)
-            }.frame(height: 31).padding(.horizontal, 8)
+            }.frame(height: 36).padding(.horizontal, 12)
                 .foregroundStyle(.white).background(.black, in: Capsule())
                 
                 .accessibilityLabel("收起状态预览")
@@ -290,9 +293,9 @@ struct PreferencesView: View {
                                 else { model.trailingWidget = widget }
                                 if let provider = widget.provider { model.refresh(provider) }
                             } label: {
-                                VStack(spacing: 3) {
+                                VStack(spacing: 5) {
                                     CompactContent(widget: widget, model: model, focus: model.focus)
-                                        .frame(maxWidth: .infinity).frame(height: 26)
+                                        .frame(maxWidth: .infinity).frame(height: 32)
                                         .foregroundStyle(.white)
                                         .background(.black, in: Capsule())
                                         .overlay {
@@ -301,7 +304,7 @@ struct PreferencesView: View {
                                             }
                                         }
                                         
-                                    Text(widget.label).font(.system(size: 10)).lineLimit(1)
+                                    Text(widget.label).font(.system(size: 11)).lineLimit(1)
                                         .foregroundStyle(selectedWidget == widget ? Color.accentColor : .secondary)
                                 }.contentShape(Rectangle())
                             }.buttonStyle(.plain).accessibilityLabel(widget.label)

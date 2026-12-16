@@ -103,6 +103,24 @@ import Foundation
     precondition(QuotaBackoff.delay(.rateLimited, failures: 1) == 300 && QuotaBackoff.delay(.rateLimited, failures: 4) == 1800)
     precondition(QuotaBackoff.delay(.rateLimited, failures: 9) == 1800 && QuotaBackoff.delay(.transient, failures: 1) == 60)
     precondition(QuotaBackoff.delay(.transient, failures: 3) == 240)
+    func glmFailure(_ status: Int, _ retry: String? = nil, at now: Date = start) -> QuotaError {
+        let headers = retry.map { ["Retry-After": $0] } ?? [:]
+        return QuotaService.glmHTTPError(HTTPURLResponse(url: URL(string: "https://bigmodel.cn")!,
+            statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!, now: now)
+    }
+    precondition(glmFailure(401).failure == .auth && glmFailure(403).failure == .auth)
+    precondition(glmFailure(408).failure == .transient && glmFailure(500).failure == .transient)
+    precondition(glmFailure(404).failure == .invalid)
+    let limited = glmFailure(429, "2400")
+    precondition(limited.failure == .rateLimited && limited.retryAfter == 2400)
+    precondition(QuotaBackoff.delay(.rateLimited, failures: 1, retryAfter: limited.retryAfter) == 2400)
+    precondition(QuotaBackoff.delay(.rateLimited, failures: 1, retryAfter: 10) == 300)
+    let retryDate = "Thu, 26 Nov 2026 07:00:00 GMT"
+    let twoMinutesBefore = ISO8601DateFormatter().date(from: "2026-11-26T06:58:00Z")!
+    precondition(glmFailure(429, retryDate, at: twoMinutesBefore).retryAfter == 120)
+    precondition(glmFailure(429, retryDate, at: twoMinutesBefore.addingTimeInterval(200)).retryAfter == 0)
+    precondition(glmFailure(429, "invalid").retryAfter == nil && glmFailure(429).retryAfter == nil)
+    precondition((glmFailure(408) as Error).localizedDescription.contains("HTTP 408"))
     precondition(IslandMorph.curve(0, bouncing: true) == 0 && abs(IslandMorph.curve(1, bouncing: true) - 1) < 0.01)
     precondition(IslandMorph.curve(0.284, bouncing: true) > 1.14 && IslandMorph.curve(0.284, bouncing: false) < 1, "opening bounces, closing does not")
     var watch = ClickWatch()
